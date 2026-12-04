@@ -1,0 +1,297 @@
+---
+title: "Blog_Post_Markdown"
+author: "Bryce Crawford"
+date: "2026-11-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+pacman::p_load(tidyverse, fpp3, lubridate, fixest, sandwich, stargazer, timeDate)
+```
+
+```{r}
+#importing accident data set
+folder <- "Data"
+
+# Pulling accident data for each year from data folder
+files <- list.files(folder, pattern = "^accident\\.csv$", 
+                   recursive = TRUE, full.names = TRUE,
+                   ignore.case = TRUE)
+print(files)
+
+```
+
+```{r}
+# creating a function that pulls each file and stacks them to create a data frame with 1 crash per row
+read_one <- function(f) {
+  read_csv(f,
+           col_types = cols(.default = col_character()),
+           locale = locale(encoding = "latin1")) |> 
+  rename_with(toupper) |> 
+    mutate(file_year = as.integer(str_match(f, "FARS(\\d{4})")[,2]))
+}
+
+fars <- map(files, read_one) |> list_rbind()
+
+```
+
+```{r}
+# pulling person data for each from data folder
+person_files <- list.files(folder, pattern = "^person\\.csv$",
+                           recursive = TRUE, full.names = TRUE,
+                           ignore.case = TRUE)
+person <- map(person_files, read_one) |> list_rbind()
+
+# Creating a new data frame with the person data that contains information on whether the driver was drinking or using drugs at the time of the accident.
+person_subst <- person |> 
+  mutate(across(any_of(c("ST_CASE", "PER_TYP", "ALC_RES", "DRUGS", "DRINKING")),
+                as.integer)) |> 
+  filter(PER_TYP == 1) |> 
+  group_by(file_year, ST_CASE) |>
+  summarize(drinking = any(DRINKING == 1, na.rm = TRUE),
+            drugs = any(DRUGS == 1, na.rm = TRUE),
+            .groups = "drop")
+fars <- fars |> 
+  mutate(ST_CASE = as.integer(ST_CASE)) |>
+  left_join(person_subst, by = c("file_year", "ST_CASE"))
+```
+
+
+```{r}
+#Creating condition varibles
+fars <- fars |> 
+  mutate(across(any_of(c("YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "STATE", "COUNTY", "FATALS", "LGT_COND", "WEATHER")),
+         as.integer),
+         date = make_date(YEAR, MONTH, DAY))
+
+fars |> count(file_year)
+```
+
+```{r}
+# Light condition recording changed in throughout data recording. Changing variables to reflect standard light condition across all years. 
+fars <- fars |> 
+  mutate(light = case_when(
+    LGT_COND == 1 ~ "Daylight",
+    LGT_COND %in% c(2,3,6) ~ "Dark",
+    LGT_COND %in% c(4,5) ~ "Dawn/Dusk",
+    .default = NA))
+
+# Standardizing weather conditions across all years. Weather condition recording changed throughout data collection.
+fars <- fars |> 
+  mutate(weather = case_when(
+    WEATHER %in% c(1,0) ~ "Clear",
+    WEATHER == 2 ~ "Rain",
+    WEATHER == 3 ~ "Sleet/Hail",
+    WEATHER %in% c(4,11) ~ "Snow",
+    WEATHER == 5 ~ "Fog",
+    WEATHER == 6 ~ "Severe Crosswinds",
+    WEATHER == 7 ~ "Blowing Sand/Dirt/Snow",
+    WEATHER == 8 ~ "Other",
+    WEATHER == 10 ~ "Cloudy",
+    .default = NA
+  ))
+
+```
+
+```{r}
+state_lookup <- fars |>
+  filter(!is.na(STATENAME)) |>
+  distinct(STATE, STATENAME)
+
+# Adding state names to dataset
+fars <- fars |>
+  select(-STATENAME) |>
+  left_join(state_lookup, by = "STATE")
+
+```
+
+
+```{r}
+# creating new data frame with chosen variables 
+fars1 <- fars |> 
+  select(file_year, date, HOUR, STATENAME, FATALS, light, weather, drugs, drinking)
+
+```
+
+```{r}
+#Plotting total accidents across entire data set by year
+fars_yearly <- fars1 |> 
+  group_by(file_year) |> 
+  summarize( crashes = n(),
+             fatalites =sum(FATALS)) |> 
+  as_tsibble(index = file_year)
+
+autoplot(fars_yearly, crashes)
+```
+
+```{r}
+# Creating variable around finding daylight savings time for each year. Before 2007 clocks moved forward on the first sunday of april and moved back the last day of october. After 2007, clocks moved forward on the second sunday in march and the first sunday in november. 
+# Finding nth sunday of each month
+nth_sunday <- function(year, month, n) {
+  first <- make_date(year,month,1)
+  first_sunday <- first + (8 - wday(first)) %% 7
+  first_sunday + 7 * (n-1)
+}
+
+# Creating function that finds the last sunday of each month
+last_sunday <- function(year, month) {
+  last <- ceiling_date(make_date(year, month, 1), "month") - 1
+  last - (wday(last)-1)
+}
+
+# Creating data frame with daylight savings time for each year in the data set.
+dst_date <- tibble( file_year = 2000:2024) |> 
+  mutate(spring = if_else(file_year < 2007, nth_sunday(file_year,4,1), nth_sunday(file_year, 3,2)),
+         fall = if_else(file_year < 2007, last_sunday(file_year, 10), nth_sunday(file_year, 11,1)))
+```
+
+```{r}
+# merging DST dates with fars1 data frame
+fars1 <- fars1 |> 
+  left_join(dst_date, by = "file_year")
+```
+
+```{r}
+# creating variable for dates that are in reference to daylight savings time
+fars1 <- fars1 |> 
+  mutate(
+    days_since_spring = as.integer( date - spring),
+    post_spring = date >= spring,
+    days_since_fall = as.integer(date - fall),
+    post_fall = date >= fall,
+  )
+```
+
+```{r}
+# Removing states that don't follow DST and removing crashes where drinking and/or drugs were involved
+crashes <- fars1 |> 
+  filter( !STATENAME %in% c("Hawaii", "Arizona"),
+          !(STATENAME == "Indiana" & file_year < 2006),
+          drinking == FALSE,
+          drugs == FALSE)
+
+easter_dates <- as.Date(Easter(2000:2024))
+
+# Creating function the adds DST variables to any data set
+add_dst_var <- function(df) {
+  df |> 
+    mutate(file_year = year(date)) |> 
+    left_join (dst_date, by = "file_year") |>
+    mutate(days_since_spring = as.integer(date - spring),
+           post_spring = date >= spring,
+           days_since_fall = as.integer(date - fall),
+           post_fall = date >= fall,
+           dow = wday(date, label = TRUE),
+           st_patricks = month(date) == 3 & day(date) == 17,
+           easter = date %in% easter_dates)
+  }
+
+```
+
+```{r}
+all_days <- seq(as.Date("2000-01-01"), as.Date("2024-12-31"), by = "day")
+
+# creating national dataset
+national <- crashes |> 
+  count(date, name = "crashes") |> 
+  complete(date = all_days, fill = list(crashes = 0 )) |> 
+  add_dst_var()
+
+# National dataset with only the 4 weeks before and after the start of DST
+national_spring <- national |> 
+  filter(between(days_since_spring, -28,27))
+
+nrow(national_spring)
+```
+
+```{r}
+# creating statewide crash data including hawaii and arizona but excluding indiana before 2006. This is done to create a dataset that can be used to compare states that observe DST and those that do not.
+state <- fars1 |>
+  filter(drinking == FALSE, drugs == FALSE) |>
+  count(STATENAME, date, name = "crashes") |>
+  complete(STATENAME, date = all_days, fill = list(crashes = 0)) |>
+  filter(!(STATENAME == "Indiana" & year(date) < 2006)) |>
+  add_dst_var() |>
+  mutate(observed_dst = !STATENAME %in% c("Arizona", "Hawaii"),
+         treat = post_spring & observed_dst)
+
+state_spring <- state |> 
+  filter(between(days_since_spring, -28,27)) |> 
+         mutate(week = floor(days_since_spring / 7),
+                dst_num = as.numeric(observed_dst))
+
+nrow(state_spring)
+```
+
+```{r}
+# Plotting fatal crashes around the spring clock change for states that observe DST and those that do not.
+plot_data <- state_spring |>
+  mutate(week = floor(days_since_spring / 7)) |>            # -4 to 3; week 0 = first week after change
+  group_by(observed_dst, week) |>
+  summarise(avg_crashes = mean(crashes), .groups = "drop") |>
+  group_by(observed_dst) |>
+  mutate(index = 100 * avg_crashes / mean(avg_crashes[week < 0])) |>   # pre-DST average = 100
+  ungroup()
+
+ggplot(plot_data, aes(x = week, y = index, colour = observed_dst)) +
+  geom_hline(yintercept = 100, colour = "grey75") +
+  geom_vline(xintercept = -0.5, linetype = "dashed", colour = "grey40") +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  scale_colour_manual(values = c(`TRUE` = "#2a78d6", `FALSE` = "#eb6834"),
+                      labels = c(`TRUE` = "DST states", `FALSE` = "Arizona & Hawaii"),
+                      name = NULL) +
+  scale_x_continuous(breaks = -4:3,
+                     labels = c("-4", "-3", "-2", "-1", "1st week\nafter", "2", "3", "4")) +
+  labs(title = "Fatal crashes around the spring clock change",
+       x = "Weeks relative to the spring transition",
+       y = "Index (pre-DST average = 100)") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+```{r}
+# variable for clusting standard errors
+cl <- ~STATENAME^file_year
+
+# Figure 1: national average daily fatal crashes by week
+national_spring |>
+  mutate(week = floor(days_since_spring / 7)) |>
+  group_by(week) |>
+  summarise(avg = mean(crashes), .groups = "drop") |>
+  ggplot(aes(x = week, y = avg)) +
+  geom_vline(xintercept = -0.5, linetype = "dashed", colour = "grey40") +
+  geom_line(colour = "#1874CD", linewidth = 0.8) +
+  geom_point(colour = "#1874CD", size = 2) +
+  labs(title = "Fatal crashes around the spring clock change",
+       x = "Weeks before and after the clock change",
+       y = "Avg. fatal crashes per day") +
+  theme_minimal()
+
+# Table 1: national
+m_nat1 <- feols(crashes ~ post_spring, data = national_spring, vcov = "hetero")
+m_nat2 <- feols(crashes ~ post_spring + days_since_spring + st_patricks + easter |
+                  dow + file_year, data = national_spring, vcov = "hetero")
+
+# Table 2: difference-in-differences
+m_did1 <- feols(crashes ~ post_spring + observed_dst + treat,
+                data = state_spring, cluster = cl)
+m_did2 <- feols(crashes ~ post_spring + treat + days_since_spring + st_patricks + easter |
+                  dow + file_year + STATENAME, data = state_spring, cluster = cl)
+m_did3 <- feols(crashes ~ treat | STATENAME + date,
+                data = state_spring, cluster = cl)
+
+# Figure 3: event study
+iplot(es, main = "Week-by-week DST effect",
+      xlab = "Weeks before and after the change")
+
+etable(m_nat1, m_nat2)
+etable(m_did1, m_did2, m_did3)
+```
+
+```{r}
+dir.create("Data/clean", showWarnings = FALSE)
+write_rds(national, "Data/clean/national_daily.rds")
+write_rds(state,    "Data/clean/state_daily.rds")
+```
+

@@ -1,0 +1,14 @@
+# Paper source and knitting leftovers (not shared)
+dst_blog.Rmd
+dst_blog.tex
+dst_blog.log
+dst_blog_files/
+
+# Raw and cleaned data (too large; README explains how to download)
+Data/
+
+# RStudio and Mac files
+.Rproj.user/
+.Rhistory
+.RData
+.DS_Store
