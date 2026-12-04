@@ -11,7 +11,7 @@ The finished write-up is `DoesSpringForwardMakesRoadsDeadlier.pdf`. All results 
 | File | Description |
 |---|---|
 | `Blog_Post_Markdown.Rmd` | All code: data cleaning, models, and figures |
-| `dst_blog_draft.pdf` | The final paper |
+| `DoesSpringForwardMakesRoadsDeadlier.pdf` | The final paper |
 | `README.md` | This file |
 
 The raw FARS data is **not** included because of its size. Follow the steps below to download it.
